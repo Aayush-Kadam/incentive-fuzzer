@@ -1,5 +1,3 @@
-# License Decision Required Before Publication
+# Software reuse
 
-No license is automatically selected in this research preview. The project lead must choose the intended software reuse terms before making the repository public. An OSI-approved permissive license such as Apache-2.0 or MIT may be suitable for original code, but this decision depends on author intent.
-
-External rule texts, citations, and encoded facts retain their own attribution and rights. A repository software license must not be represented as relicensing external source material. Until a license is selected, public redistribution and reuse permissions remain unspecified.
+The [MIT License](LICENSE) applies only to original software by Aayush Kadam in this revision. Research texts, external rules, datasets, citations and third-party materials are excluded. Dependencies retain their own terms. Earlier releases remain as published.

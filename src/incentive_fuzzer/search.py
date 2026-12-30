@@ -428,8 +428,19 @@ def replay_finding(spec: InstitutionSpec, finding: Finding) -> bool:
         result = evaluate(spec, finding.baseline_state, finding.action)
     except IncentiveSpecError:
         return False
-    return (base.utility == finding.baseline_utility and result.utility == finding.result_utility
-            and result.utility - base.utility == finding.utility_delta and result.resulting_state.values == finding.result_state)
+    gain = result.utility - base.utility
+    severity = finding.severity_components
+    return (gain > 0
+            and base.utility == finding.baseline_utility and result.utility == finding.result_utility
+            and gain == finding.utility_delta and result.resulting_state.values == finding.result_state
+            and base.outcome.designer_outcomes == finding.baseline_designer_outcomes
+            and result.outcome.designer_outcomes == finding.result_designer_outcomes
+            and result.action_cost == finding.action_cost
+            and gain == finding.violation_magnitude
+            and severity.private_gain == gain and severity.violation_magnitude == gain
+            and severity.action_cost == result.action_cost
+            and severity.designer_loss == _designer_loss(base, result)
+            and result.trace == finding.trace)
 
 
 def reduction_objective(finding: Finding) -> tuple[Any, ...]:

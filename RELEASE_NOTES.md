@@ -22,5 +22,5 @@ This is not production software or validation for policy use. External encodings
 
 ## Open release decision
 
-No software license is granted by this preview yet. `CITATION.cff` records `NOASSERTION`. Before public publication, the project lead should select a license after confirming intended reuse terms and the separate attribution/licensing constraints of benchmark source material.
+The [MIT License](LICENSE) applies only to original software by Aayush Kadam in this revision. Research texts, external rules, datasets, citations and third-party materials are excluded. Dependencies retain their own terms. Earlier releases remain as published.
 

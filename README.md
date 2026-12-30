@@ -10,7 +10,7 @@ This repository is a **research preview**, not a production policy-auditing syst
 
 **Start with evidence:** [reviewer walkthrough](docs/REVIEWER_WALKTHROUGH.md) · [quickstart](#quickstart) · [limitations](docs/LIMITATIONS.md).
 
-**Reuse terms:** this public preview has no selected software license. Read [LICENSE_DECISION.md](LICENSE_DECISION.md) before redistribution or reuse; public visibility does not grant an open-source license.
+**Reuse terms:** The [MIT License](LICENSE) applies only to original software by Aayush Kadam in this revision. Research texts, external rules, datasets, citations and third-party materials are excluded. Dependencies retain their own terms. Earlier releases remain as published.
 
 ## What it is
 
