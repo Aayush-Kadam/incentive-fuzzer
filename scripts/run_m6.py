@@ -6,6 +6,7 @@ from decimal import Decimal
 import json
 from pathlib import Path
 from time import perf_counter
+from math import prod
 
 from incentive_fuzzer.core import evaluate, load_spec, spec_hash
 from incentive_fuzzer.game import enumerate_pure_nash, game_hash
@@ -17,7 +18,7 @@ from incentive_fuzzer.repair import (
     edit_parameters, evaluate_constraints, hard_cutoff_to_phase_out, make_candidate,
     multiply_action_cost, mutation_fragility, mutation_values, pareto_frontier, run_repair_loop,
 )
-from incentive_fuzzer.search import SearchBudget, SearchDomain, SearchEngine, SearchProblem
+from incentive_fuzzer.search import SearchBudget, SearchDomain, SearchEngine, SearchProblem, exhaustive_candidates, combined_candidates
 from incentive_fuzzer.verify import FormalDomain, FormalVerifier
 
 
@@ -26,6 +27,55 @@ OUT = ROOT / "experiments" / "m6"
 D = Decimal
 H, M = "HONEST", "MANIPULATE"
 B0 = BehavioralScenario("B0", BehavioralKind.FULL_OPTIMIZATION)
+
+
+# Explicit evidence manifests: identities and allowed positive terminal statuses.
+GENERIC_CHECKS = {
+    ("M2", "fresh exhaustive search"): ("EXHAUSTIVE_NO_VIOLATION",),
+    ("M2", "combined search"): ("NO_VIOLATION_FOUND_WITHIN_BUDGET",),
+    ("M3", "formal profitable deviation"): ("FORMALLY_SATISFIED_WITHIN_DOMAIN",),
+    ("M4", "frozen population exposure"): ("PASS",),
+}
+SCHOLARSHIP_CHECKS = GENERIC_CHECKS | {("M2", "original witness replay"): ("FIXED",)}
+GAME_CHECKS = {("M5", "target manipulation equilibrium"): ("REMOVED",)}
+
+def nonapplicable(layer, name, reason):
+    return RegressionCheck(layer, name, "NOT_APPLICABLE", None, {"reason": reason})
+
+def search_check(name, result, expected, good_status):
+    actual = result.statistics
+    complete = (expected > 0 and actual.candidate_count == expected and
+                actual.evaluation_count == 2 * expected and actual.raw_findings == len(result.raw_findings))
+    status = result.status.value
+    passed = (False if result.raw_findings else
+              True if complete and status == good_status else None)
+    return RegressionCheck("M2", name, status, passed,
+                           {"expected_candidates": expected, "actual_candidates": actual.candidate_count,
+                            "evaluations": actual.evaluation_count, "findings": len(result.raw_findings)})
+
+def formal_check(result):
+    status = result.status.value
+    passed = True if status == "FORMALLY_SATISFIED_WITHIN_DOMAIN" else False if status == "FORMALLY_VIOLATED" else None
+    return RegressionCheck("M3", "formal profitable deviation", status, passed)
+
+def expected_population(population, action_values):
+    return {member.id: 1 + sum(prod(len(v) for v in action_values[a].values())
+                   for a in (member.action_availability or tuple(action_values))) for member in population.members}
+
+def population_check(result, expected):
+    actual = {member.member_id: member.evaluations for member in result.individuals}
+    complete = bool(expected) and len(actual) == len(result.individuals) and actual == expected and result.evaluations == sum(expected.values())
+    share = result.summary.profitable_share
+    if isinstance(share, D) and share.is_finite() and 0 <= share <= 1:
+        passed = False if share > 0 else True if complete else None
+    else:
+        passed = None
+    return RegressionCheck("M4", "frozen population exposure", "PASS" if passed is True else "FAIL" if passed is False else "INCOMPLETE", passed,
+                           {"expected_evaluations": sum(expected.values()), "actual_evaluations": result.evaluations})
+
+def scholarship_original_witness_check():
+    # No actual original witness artifact replay exists in this caller. Fresh search cannot substitute.
+    return RegressionCheck("M2", "original witness replay", "NOT_REPLAYED", None)
 
 
 def norm(value):
@@ -58,10 +108,11 @@ def search(spec, states, action, controls, records=None, kinds=None):
                           {action: {"amount": tuple(D(x) for x in controls)}}, {},
                           None if records is None else tuple({k: D(v) for k, v in row.items()} for row in records))
     problem = SearchProblem(spec, domain, allowed_actions=(action,), action_kinds=kinds or {})
+    expected = (sum(1 for _ in exhaustive_candidates(problem)), sum(1 for _ in combined_candidates(problem, 17)))
     exhaustive = SearchEngine(problem).run("exhaustive", SearchBudget(100000, 100000, 60))
     combined = SearchEngine(problem).run("combined", SearchBudget(100000, 100000, 60), seed=17)
     max_gain = max((finding.utility_delta for finding in exhaustive.raw_findings), default=D(0))
-    return problem, exhaustive, combined, max_gain
+    return problem, exhaustive, combined, max_gain, expected
 
 
 def formal(spec, states, action, controls):
@@ -82,7 +133,9 @@ def scholarship_population(spec):
     population = deterministic_grid("m6-scholarship", {"true_income": tuple(range(499995, 500011)),
         "reported_income": tuple(range(499995, 500011))}, (0,1,10,100,1000,50000,99999,100000),
         (0,.5,1,2), correlated=True)
-    return evaluate_population(spec, population, B0, {"reduce_work": {"amount": tuple(range(21))}})
+    action_values = {"reduce_work": {"amount": tuple(range(21))}}
+    expected = expected_population(population, action_values)
+    return evaluate_population(spec, population, B0, action_values), expected
 
 
 def evaluate_scholarship(original, candidate, original_gain, original_outputs, parameters, family, changes):
@@ -90,10 +143,10 @@ def evaluate_scholarship(original, candidate, original_gain, original_outputs, p
     threshold = int(spec.parameters.get("threshold").value)
     probe = sorted(set(range(499995, 500011)) | {threshold-1, threshold, threshold+1})
     records = [{"true_income": x, "reported_income": x} for x in probe]
-    _, exhaustive, combined, max_gain = search(spec, {"true_income": (), "reported_income": ()},
+    _, exhaustive, combined, max_gain, expected = search(spec, {"true_income": (), "reported_income": ()},
         "reduce_work", range(21), records, {"reduce_work": "productive_effort"})
     formal_result = formal(spec, {"true_income": probe, "reported_income": probe}, "reduce_work", range(21))
-    population = scholarship_population(spec)
+    population, population_expected = scholarship_population(spec)
     outputs = [benefit(spec, {"true_income": D(x), "reported_income": D(x)}) for x in range(499995,500011)]
     schedule_distance = sum((abs(a-b) for a,b in zip(outputs,original_outputs)),D(0))
     recipient_impact = D(sum(a!=b for a,b in zip(outputs,original_outputs)))/D(len(outputs))
@@ -106,7 +159,7 @@ def evaluate_scholarship(original, candidate, original_gain, original_outputs, p
         for mutated in mutation_values(end,start+D(1),D(700000)):
             try: mutated_spec=hard_cutoff_to_phase_out(original,"benefit","reported_income","award",start,mutated)
             except Exception: continue
-            _,_,_,gain=search(mutated_spec,{"true_income":(),"reported_income":()},"reduce_work",range(21),records)
+            _,_,_,gain,_=search(mutated_spec,{"true_income":(),"reported_income":()},"reduce_work",range(21),records)
             mutation_results.append(MutationResult("phase_out_end",end,mutated,gain>0,"target returned" if gain>0 else "clean"))
     else:
         name=next(iter(changes)); base=changes[name]
@@ -116,7 +169,7 @@ def evaluate_scholarship(original, candidate, original_gain, original_outputs, p
             mutated_threshold=int(mutated_spec.parameters["threshold"].value)
             mutation_probe=sorted(set(probe)|{mutated_threshold-1,mutated_threshold,mutated_threshold+1})
             mutation_records=[{"true_income":x,"reported_income":x} for x in mutation_probe]
-            _,_,_,gain=search(mutated_spec,{"true_income":(),"reported_income":()},"reduce_work",range(21),mutation_records)
+            _,_,_,gain,_=search(mutated_spec,{"true_income":(),"reported_income":()},"reduce_work",range(21),mutation_records)
             mutation_results.append(MutationResult(name,base,mutated,gain>0,"target returned" if gain>0 else "clean"))
     fragility=mutation_fragility(tuple(mutation_results))
     metrics={"max_residual_gain":max_gain,"original_max_gain":original_gain,
@@ -128,21 +181,22 @@ def evaluate_scholarship(original, candidate, original_gain, original_outputs, p
     constraints=evaluate_constraints((RepairConstraint("coverage","coverage",">=",D(50000)),
         RepairConstraint("benefit_cap","max_benefit","<=",D(100000)),
         RepairConstraint("segments","segments","<=",D(3))),metrics)
-    checks=(RegressionCheck("M2","original witness replay","FIXED" if max_gain==0 else "SURVIVES",max_gain==0),
-        RegressionCheck("M2","fresh exhaustive search",exhaustive.status.value,max_gain==0,{"findings":len(exhaustive.raw_findings)}),
-        RegressionCheck("M2","combined search",combined.status.value,len(combined.raw_findings)==0),
-        RegressionCheck("M3","formal profitable deviation",formal_result.status.value,"SATISFIED" in formal_result.status.value),
-        RegressionCheck("M4","frozen population exposure","PASS" if population.summary.profitable_share==0 else "FAIL",population.summary.profitable_share==0),
-        RegressionCheck("M5","equilibrium regression","NOT_APPLICABLE",None))
-    evaluation=classify_evaluation(candidate,metrics,constraints,checks)
+    checks=(scholarship_original_witness_check(),
+        search_check("fresh exhaustive search",exhaustive,expected[0],"EXHAUSTIVE_NO_VIOLATION"),
+        search_check("combined search",combined,expected[1],"NO_VIOLATION_FOUND_WITHIN_BUDGET"),
+        formal_check(formal_result), population_check(population,population_expected),
+        nonapplicable("M5","equilibrium regression","single-agent scholarship model"))
+    evaluation=classify_evaluation(candidate,metrics,constraints,checks,
+        required_checks=SCHOLARSHIP_CHECKS, required_constraints=("coverage","benefit_cap","segments"))
     return evaluation,mutation_results,formal_result.status.value
 
 
 def generic_spec_evaluation(candidate, original_gain, states, action, controls, population, action_values,
                             constraints_def, formal_states):
     spec=candidate.mechanism
-    _,exhaustive,combined,max_gain=search(spec,states,action,controls)
+    _,exhaustive,combined,max_gain,expected=search(spec,states,action,controls)
     formal_result=formal(spec,formal_states,action,controls)
+    population_expected = expected_population(population, action_values)
     pop=evaluate_population(spec,population,B0,action_values)
     metrics={"max_residual_gain":max_gain,"original_max_gain":original_gain,
         "population_profitable_share":pop.summary.profitable_share,"population_max_gain":pop.summary.max_gain,
@@ -151,12 +205,12 @@ def generic_spec_evaluation(candidate, original_gain, states, action, controls, 
         "harmful_equilibria":D(0),"mutation_fragility":D(0)}
     metrics.update({name:value for name,value in candidate.parameter_changes.items()})
     constraints=evaluate_constraints(constraints_def,metrics)
-    checks=(RegressionCheck("M2","fresh exhaustive search",exhaustive.status.value,max_gain==0),
-        RegressionCheck("M2","combined search",combined.status.value,len(combined.raw_findings)==0),
-        RegressionCheck("M3","formal profitable deviation",formal_result.status.value,"SATISFIED" in formal_result.status.value),
-        RegressionCheck("M4","frozen population exposure","PASS" if pop.summary.profitable_share==0 else "FAIL",pop.summary.profitable_share==0),
-        RegressionCheck("M5","equilibrium regression","NOT_APPLICABLE",None))
-    return classify_evaluation(candidate,metrics,constraints,checks),formal_result.status.value
+    checks=(search_check("fresh exhaustive search",exhaustive,expected[0],"EXHAUSTIVE_NO_VIOLATION"),
+        search_check("combined search",combined,expected[1],"NO_VIOLATION_FOUND_WITHIN_BUDGET"),
+        formal_check(formal_result), population_check(pop,population_expected),
+        nonapplicable("M5","equilibrium regression","single-agent model"))
+    return classify_evaluation(candidate,metrics,constraints,checks,required_checks=GENERIC_CHECKS,
+        required_constraints=tuple(item.id for item in constraints_def)),formal_result.status.value
 
 
 def row(evaluation, formal_status="NOT_APPLICABLE"):
@@ -192,7 +246,7 @@ def main():
     scholarship_problem=RepairProblem("scholarship",spec_hash(scholarship),"m2-scholarship-cliff","no_profitable_downward_manipulation",
         scholarship_params,(),tuple(RepairObjective(name,"min") for name in ("max_residual_gain","positive_fiscal_deviation","distance","complexity","harmful_equilibria","mutation_fragility")),RepairBudget())
     base_records=[{"true_income":x,"reported_income":x} for x in range(499995,500011)]
-    _,_,_,scholarship_original_gain=search(scholarship,{"true_income":(),"reported_income":()},"reduce_work",range(21),base_records)
+    _,_,_,scholarship_original_gain,_=search(scholarship,{"true_income":(),"reported_income":()},"reduce_work",range(21),base_records)
     original_outputs=[benefit(scholarship,{"true_income":D(x),"reported_income":D(x)}) for x in range(499995,500011)]
     scholarship_candidates=[]
     for name,values in (("threshold",scholarship_params[0].values),("award",scholarship_params[1].values)):
@@ -215,7 +269,7 @@ def main():
     stacked_params=(RepairParameter("award_a",D(8),tuple(map(D,(0,2,4,6,8))),D(8)),RepairParameter("award_b",D(5),tuple(map(D,(0,1,3,5))),D(5)))
     stacked_problem=RepairProblem("stacked",spec_hash(stacked),"m2-stacked","no_profitable_deviation",stacked_params,(),
         (RepairObjective("max_residual_gain","min"),RepairObjective("distance","min")),RepairBudget())
-    _,_,_,stacked_original_gain=search(stacked,{"income":range(21)},"reduce_income",range(6))
+    _,_,_,stacked_original_gain,_=search(stacked,{"income":range(21)},"reduce_income",range(6))
     stacked_pop=deterministic_grid("stacked",{"income":tuple(range(21))},(0,1,5,10))
     stacked_evals=[]
     for a in stacked_params[0].values:
@@ -230,7 +284,7 @@ def main():
     # E4 procurement.
     procurement=load_spec(ROOT/"examples/procurement_threshold.yaml")
     procurement_params=(RepairParameter("threshold",D(100),tuple(map(D,(98,99,100,101,102))),D(10)),RepairParameter("process_cost",D(20),tuple(map(D,(0,5,10,15,20))),D(20)),RepairParameter("cost_multiplier",D(1),tuple(map(D,(1,5,10,19,20))),D(20)))
-    _,_,_,proc_original_gain=search(procurement,{"transaction_value":range(95,106)},"reduce_scope",range(11))
+    _,_,_,proc_original_gain,_=search(procurement,{"transaction_value":range(95,106)},"reduce_scope",range(11))
     procurement_pop=deterministic_grid("procurement",{"transaction_value":tuple(range(95,106))},(0,1,5,10,20))
     procurement_evals=[]
     candidates=[]
@@ -262,7 +316,10 @@ def main():
                 if (cost,bonus,threshold)==(D(2),D(4),D(2)): continue
                 game=aggregate_threshold_claim(bonus,cost,int(threshold)); changes={"cost":cost,"bonus":bonus,"threshold":threshold}
                 candidate=make_candidate(game_hash(original_game),"GAME_PARAMETER_EDIT",changes,game_params,game,game_hash(game))
-                profiles=equilibrium_profiles(game); harmful=D((M,M) in profiles); honest=D((H,H) in profiles)
+                expected_profiles=prod(len(player.actions) for player in game.players)
+                result=enumerate_pure_nash(game)
+                profiles={tuple(eq.joint_action.actions[p.id] for p in game.players) for eq in result.equilibria}
+                harmful=D((M,M) in profiles); honest=D((H,H) in profiles)
                 mutation_results=[]
                 for name,value,lower,upper in (("cost",cost,D(0),D(10)),("bonus",bonus,D(0),D(10))):
                     for mutated in mutation_values(value,lower,upper):
@@ -277,8 +334,15 @@ def main():
                     "fiscal_deviation":fiscal-D(8),"positive_fiscal_deviation":max(fiscal-D(8),D(0)),"mutation_fragility":fragility,
                     "population_profitable_share":D(0)}
                 constraints=evaluate_constraints((RepairConstraint("bonus_min","bonus",">=",D(3)),RepairConstraint("payout","positive_payout",">=",D(1)),RepairConstraint("honest","honest_equilibrium",">=",D(1))),metrics)
-                checks=(RegressionCheck("M2","single-agent attack","NOT_APPLICABLE",None),RegressionCheck("M3","formal check","NOT_APPLICABLE",None),RegressionCheck("M4","population","NOT_APPLICABLE",None),RegressionCheck("M5","target manipulation equilibrium","REMOVED" if not harmful else "PRESENT",not bool(harmful),{"equilibria":["|".join(p) for p in sorted(profiles)]}))
-                evaluation=classify_evaluation(candidate,metrics,constraints,checks)
+                complete=(expected_profiles>0 and result.profiles_evaluated==expected_profiles and result.method=="EXACT_FINITE_ENUMERATION")
+                checks=(nonapplicable("M2","single-agent attack","finite strategic game"),
+                    nonapplicable("M3","formal check","finite Nash enumeration instead of scalar formal check"),
+                    nonapplicable("M4","population","finite strategic game"),
+                    RegressionCheck("M5","target manipulation equilibrium","REMOVED" if not harmful else "PRESENT",
+                      False if harmful else True if complete else None,{"equilibria":["|".join(p) for p in sorted(profiles)],
+                      "expected_profiles":expected_profiles,"actual_profiles":result.profiles_evaluated}))
+                evaluation=classify_evaluation(candidate,metrics,constraints,checks,
+                    required_checks=GAME_CHECKS,required_constraints=("bonus_min","payout","honest"))
                 game_evals.append(evaluation); all_evaluations.append(evaluation)
     game_frontier=pareto_frontier(tuple(game_evals),game_objectives)
 

@@ -51,7 +51,9 @@ def make_eval(problem, value, residual, distance, passed=True):
                "complexity": D(1), "harmful_equilibria": D(0), "mutation_fragility": D(0)}
     constraints = evaluate_constraints(problem.constraints, metrics)
     checks = (RegressionCheck("M2", "target", "PASS" if passed else "FAIL", passed),)
-    return classify_evaluation(candidate, metrics, constraints, checks)
+    return classify_evaluation(candidate, metrics, constraints, checks,
+                               required_checks={("M2", "target"): ("PASS",)},
+                               required_constraints=("coverage",))
 
 
 def test_repair_id_deterministic_and_sensitive():
