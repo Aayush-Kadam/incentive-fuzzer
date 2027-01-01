@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import csv
 from dataclasses import asdict
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation
+from hashlib import sha256
 import json
 from pathlib import Path
 from time import perf_counter
 from math import prod
 
-from incentive_fuzzer.core import evaluate, load_spec, spec_hash
+from incentive_fuzzer.core import ActionInstance, IncentiveSpecError, TraceStep, evaluate, load_spec, spec_hash
 from incentive_fuzzer.game import enumerate_pure_nash, game_hash
 from incentive_fuzzer.game_fixtures import aggregate_threshold_claim, safe_interaction_control
 from incentive_fuzzer.population import BehavioralKind, BehavioralScenario, deterministic_grid, evaluate_population
@@ -18,7 +19,8 @@ from incentive_fuzzer.repair import (
     edit_parameters, evaluate_constraints, hard_cutoff_to_phase_out, make_candidate,
     multiply_action_cost, mutation_fragility, mutation_values, pareto_frontier, run_repair_loop,
 )
-from incentive_fuzzer.search import SearchBudget, SearchDomain, SearchEngine, SearchProblem, exhaustive_candidates, combined_candidates
+from incentive_fuzzer.search import (Boundary, Finding, SeverityComponents, SearchBudget, SearchDomain, SearchEngine, SearchProblem,
+    exhaustive_candidates, combined_candidates, finding_to_json, replay_finding)
 from incentive_fuzzer.verify import FormalDomain, FormalVerifier
 
 
@@ -73,9 +75,92 @@ def population_check(result, expected):
     return RegressionCheck("M4", "frozen population exposure", "PASS" if passed is True else "FAIL" if passed is False else "INCOMPLETE", passed,
                            {"expected_evaluations": sum(expected.values()), "actual_evaluations": result.evaluations})
 
-def scholarship_original_witness_check():
-    # No actual original witness artifact replay exists in this caller. Fresh search cannot substitute.
-    return RegressionCheck("M2", "original witness replay", "NOT_REPLAYED", None)
+# Original M2 reduced witness and run manifest, frozen at m2-adversarial-search
+# (1162f2c722f590abd6f9f33c9ca219163a10b115); unchanged at m6 and current base.
+M2_FINDINGS_SHA256 = "e84e4964a6d2677358b8ca47160fe7cf53408697e099c442facbf03a8dfaf634"
+M2_MANIFEST_SHA256 = "3e5f99655a506aaa07694825d47fe8ff145e8ff5789ed0f45d0552ade26a67a9"
+M2_SCHOLARSHIP_SPEC_SHA256 = "25045d87c6eaf236aee278813efb5099e912bb0e27e0387ad35bd39706b2a656"
+M2_SCHOLARSHIP_WITNESS_ID = "fd92718cff80e2194764"
+M2_SCHOLARSHIP_POLICY_HASH = "1937c8cf47ddd621b89be30f778e8001eff3ba1a9e2b32696567ad03dec923e5"
+
+
+def _frozen_numeric(value):
+    if value is None or type(value) is bool:
+        return value
+    if type(value) is dict:
+        return {key: _frozen_numeric(item) for key, item in value.items()}
+    if type(value) is not str:
+        raise ValueError("unexpected frozen numeric representation")
+    out = Decimal(value)
+    if not out.is_finite():
+        raise ValueError("nonfinite frozen numeric representation")
+    return out
+
+
+def _frozen_finding(raw):
+    fields = dict(raw)
+    for name in ("baseline_state", "result_state", "baseline_designer_outcomes", "result_designer_outcomes",
+                 "baseline_utility", "result_utility", "utility_delta", "violation_magnitude", "action_cost"):
+        fields[name] = _frozen_numeric(fields[name])
+    action = fields["action"]
+    if set(action) != {"name", "controls"}:
+        raise ValueError("unexpected frozen action schema")
+    fields["action"] = ActionInstance(action["name"], _frozen_numeric(action["controls"]))
+    fields["severity_components"] = SeverityComponents(**_frozen_numeric(fields["severity_components"]))
+    origin = fields["boundary_origin"]
+    fields["boundary_origin"] = Boundary(**(origin | {"value": _frozen_numeric(origin["value"])})) if origin else None
+    fields["trace"] = tuple(TraceStep(**(item | {"value": _frozen_numeric(item["value"])})) for item in fields["trace"])
+    fields["assumptions"] = tuple(fields["assumptions"])
+    finding = Finding(**fields)
+    if json.loads(finding_to_json(finding)) != raw:
+        raise ValueError("frozen witness did not round-trip")
+    return finding
+
+
+def scholarship_original_witness_check(original=None, candidate=None, *, root=None):
+    """Replay the original committed finding, then its exact state/action on the repair.
+
+    This gate alone establishes neither fresh-search completeness nor any other
+    repair criterion. Evidence missing, altered, or invalid is never a pass.
+    """
+    def hold(reason):
+        return RegressionCheck("M2", "original witness replay", "NOT_REPLAYED", None, {"reason": reason})
+    if original is None or candidate is None:
+        return hold("original and candidate not supplied")
+    root = ROOT if root is None else Path(root)
+    try:
+        artifact = (root / "experiments/m2/runs/findings.json").read_bytes()
+        manifest = (root / "experiments/m2/runs/run_manifest.json").read_bytes()
+        source = (root / "examples/scholarship_cliff.yaml").read_bytes()
+        if (sha256(artifact).hexdigest() != M2_FINDINGS_SHA256 or
+            sha256(manifest).hexdigest() != M2_MANIFEST_SHA256 or
+            sha256(source).hexdigest() != M2_SCHOLARSHIP_SPEC_SHA256):
+            return hold("frozen evidence checksum mismatch")
+        finding = _frozen_finding(json.loads(artifact)["scholarship_cliff"])
+        if (finding.finding_id != M2_SCHOLARSHIP_WITNESS_ID or
+            finding.policy_hash != M2_SCHOLARSHIP_POLICY_HASH or
+            finding.property_id != "no_profitable_deviation" or
+            finding.action.name != "reduce_work" or
+            spec_hash(original) != finding.policy_hash or
+            candidate.parent_spec_hash != finding.policy_hash or
+            spec_hash(candidate.mechanism) != candidate.candidate_spec_hash):
+            return hold("frozen finding, policy or repair identity mismatch")
+        if not replay_finding(original, finding):
+            return hold("original witness native replay failed")
+        baseline = evaluate(candidate.mechanism, finding.baseline_state)
+        result = evaluate(candidate.mechanism, finding.baseline_state, finding.action)
+        gain = result.utility - baseline.utility
+        if not gain.is_finite() or result.resulting_state.values != finding.result_state:
+            return hold("repair did not preserve the frozen action transition")
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, InvalidOperation, IncentiveSpecError):
+        return hold("missing or invalid frozen witness evidence")
+    fixed = gain <= 0
+    return RegressionCheck("M2", "original witness replay", "FIXED" if fixed else "SURVIVES", fixed,
+                           {"witness_id": finding.finding_id, "findings_sha256": M2_FINDINGS_SHA256,
+                            "manifest_sha256": M2_MANIFEST_SHA256, "source_spec_sha256": M2_SCHOLARSHIP_SPEC_SHA256,
+                            "original_policy_hash": finding.policy_hash, "candidate_spec_hash": candidate.candidate_spec_hash,
+                            "original_gain": finding.utility_delta, "candidate_baseline_utility": baseline.utility,
+                            "candidate_result_utility": result.utility, "candidate_gain": gain})
 
 
 def norm(value):
@@ -181,7 +266,7 @@ def evaluate_scholarship(original, candidate, original_gain, original_outputs, p
     constraints=evaluate_constraints((RepairConstraint("coverage","coverage",">=",D(50000)),
         RepairConstraint("benefit_cap","max_benefit","<=",D(100000)),
         RepairConstraint("segments","segments","<=",D(3))),metrics)
-    checks=(scholarship_original_witness_check(),
+    checks=(scholarship_original_witness_check(original, candidate),
         search_check("fresh exhaustive search",exhaustive,expected[0],"EXHAUSTIVE_NO_VIOLATION"),
         search_check("combined search",combined,expected[1],"NO_VIOLATION_FOUND_WITHIN_BUDGET"),
         formal_check(formal_result), population_check(population,population_expected),
