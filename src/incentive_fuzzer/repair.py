@@ -21,6 +21,7 @@ class RepairStatus(str, Enum):
     REPAIR_INDUCED_VULNERABILITY = "REPAIR_INDUCED_VULNERABILITY"
     CONSTRAINT_VIOLATION = "CONSTRAINT_VIOLATION"
     UNSUPPORTED = "UNSUPPORTED"
+    INSUFFICIENT_EVIDENCE = "INSUFFICIENT_EVIDENCE"
     NO_REPAIR_NEEDED = "NO_REPAIR_NEEDED"
 
 
@@ -313,19 +314,47 @@ def regression_gate(repair_identifier: str, checks: tuple[RegressionCheck, ...])
 
 
 def classify_evaluation(candidate: RepairCandidate, metrics: Mapping[str, Decimal],
-                        constraints: tuple[ConstraintResult, ...], checks: tuple[RegressionCheck, ...]) -> RepairEvaluation:
-    gate = regression_gate(candidate.repair_id, checks)
-    if any(not result.passed for result in constraints):
+                        constraints: tuple[ConstraintResult, ...], checks: tuple[RegressionCheck, ...],
+                        *, required_checks: Mapping[tuple[str, str], tuple[str, ...]] | None = None,
+                        required_constraints: tuple[str, ...] | None = None) -> RepairEvaluation:
+    """Fail closed for positive certification without an explicit frozen manifest."""
+    valid = lambda x: isinstance(x, Decimal) and x.is_finite()
+    residual = metrics.get("max_residual_gain")
+    original = metrics.get("original_max_gain")
+    if any(result.passed is False for result in constraints):
         status = RepairStatus.CONSTRAINT_VIOLATION
     elif any(check.status == RepairStatus.REPAIR_INDUCED_VULNERABILITY.value for check in checks):
         status = RepairStatus.REPAIR_INDUCED_VULNERABILITY
-    elif metrics.get("max_residual_gain", Decimal("0")) > 0:
-        original = metrics.get("original_max_gain", metrics["max_residual_gain"])
-        status = RepairStatus.PARTIALLY_FIXED if metrics["max_residual_gain"] < original else RepairStatus.TARGET_NOT_FIXED
-    elif gate.gate_status is GateStatus.REPAIR_FAIL:
+    elif not valid(residual) or residual < 0:
+        status = RepairStatus.INSUFFICIENT_EVIDENCE
+    elif residual > 0:
+        if not valid(original) or original < 0:
+            status = RepairStatus.INSUFFICIENT_EVIDENCE
+        else:
+            status = RepairStatus.PARTIALLY_FIXED if residual < original else RepairStatus.TARGET_NOT_FIXED
+    elif any(check.passed is False for check in checks):
         status = RepairStatus.REGRESSION_FAILURE
     else:
-        status = RepairStatus.TARGET_FIXED
+        status = RepairStatus.INSUFFICIENT_EVIDENCE
+        keys = [(check.layer, check.check) for check in checks]
+        ids = [cr.constraint_id for cr in constraints]
+        ops = {"<=": lambda a,b:a<=b, ">=": lambda a,b:a>=b, "==": lambda a,b:a==b,
+               "<": lambda a,b:a<b, ">": lambda a,b:a>b}
+        if (required_checks and required_constraints is not None
+                and len(keys) == len(set(keys))
+                and len(ids) == len(set(ids))
+                and len(required_constraints) == len(set(required_constraints))
+                and set(ids) == set(required_constraints)
+                and set(required_checks) <= set(keys)
+                and all(check.passed is True and check.status in required_checks[(check.layer, check.check)]
+                        if (check.layer, check.check) in required_checks else
+                        (check.passed is None and check.status == "NOT_APPLICABLE"
+                         and isinstance(check.details.get("reason"), str) and check.details["reason"].strip())
+                        for check in checks)
+                and all(valid(cr.actual) and valid(cr.bound) and cr.passed is True and cr.operator in ops
+                        for cr in constraints)):
+            status = (RepairStatus.TARGET_FIXED if all(ops[cr.operator](cr.actual, cr.bound) for cr in constraints)
+                      else RepairStatus.CONSTRAINT_VIOLATION)
     gate_status = GateStatus.REPAIR_PASS if status is RepairStatus.TARGET_FIXED else GateStatus.REPAIR_FAIL
     return RepairEvaluation(candidate, dict(metrics), constraints, checks, status, gate_status)
 
